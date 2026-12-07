@@ -453,6 +453,8 @@ struct ggml_hexagon_session {
     uint64_t vtcm_size   = 0;
     size_t   max_vmem    = 0;
     size_t   max_bufsize = 0;
+    size_t   mapped_bytes = 0; // sum of fastrpc_mmap'ed buffer sizes, bounded by map_limit
+    size_t   map_limit    = 0; // host-side mapping budget advertised through ggml_backend_dev_memory
     uint32_t fence_seq   = 0;
 
     std::atomic<uint64_t> batch_req_seq{0};
@@ -591,12 +593,25 @@ struct ggml_hexagon_shared_buffer {
         if (!this->mem) return;
         fastrpc_map_flags flags = this->pinned ? FASTRPC_MAP_FD : FASTRPC_MAP_FD_DELAYED;
 
+        // Refuse mappings past the host-side budget instead of letting the
+        // kernel reject them: FastRPC answers an oversized mapping with
+        // -EINVAL ("dma_buf_map_attachment ret -22"), which says nothing about
+        // the graph that asked for it. Failing here surfaces the actual cap
+        // through the caller's error path, which can then retry out of memory.
+        if (sess->mapped_bytes + size() > sess->map_limit) {
+            GGML_LOG_ERROR("ggml-hex: %s mapping budget exhausted : mapped %zu + requested %zu > limit %zu\n",
+                    sess->c_name(), sess->mapped_bytes, size(), sess->map_limit);
+            throw std::runtime_error("ggml-hex: mapping budget exhausted");
+        }
+
         int err = fastrpc_mmap(sess->domain_id, fd(), (void *) base(), 0, size(), flags);
         if (err != 0) {
             GGML_LOG_ERROR("ggml-hex: %s buffer mapping failed : domain_id %d size %zu fd %d error 0x%08x\n", sess->c_name(),
                     sess->domain_id, size(), fd(), (unsigned) err);
             throw std::runtime_error("ggml-hex: fastrpc_mmap failed (see log for details)");
         }
+
+        sess->mapped_bytes += size();
 
         HEX_VERBOSE("ggml-hex: %s mapped buffer: base %p size %zu fd %d pinned %u\n",
                 sess->c_name(), (void *) base(), size(), fd(), pinned);
@@ -606,6 +621,7 @@ struct ggml_hexagon_shared_buffer {
 
     void unmap() {
         if (!this->mapped) return;
+        sess->mapped_bytes -= size();
 
         if (!this->pinned && mem) {
             // HTP might still hold a reference, tell it drop it
@@ -3909,6 +3925,27 @@ void ggml_hexagon_session::allocate(const ggml_hexagon_device_config & config) n
     // Query HW info and resolve session options
     this->max_bufsize = opt_mbuf;
     {
+        // Set before the fence buffer maps, which is the first mapping this
+        // session makes. FastRPC serves every buffer mapped into the CDSP
+        // process domain out of one fixed VA pool, roughly the size of vmem;
+        // going past it fails inside the kernel with -EINVAL and no context.
+        // Cap the session's mappings here instead so an oversized request
+        // fails where the caller can still handle it.
+        //
+        // The pool is shared, not guest-private: every other client of the
+        // domain (the vendor camera stack, the daemon's own rpc mem buffers,
+        // any earlier mapping the kernel has not torn down yet) draws from it
+        // too, so a limit equal to vmem still oversubscribes it. Leave a
+        // reserve for those clients; over a few runs the unreserved tail
+        // stretched to ~700 MiB.
+        const char * str_vmmap = getenv("GGML_HEXAGON_VMMAP");
+        const size_t budget    = str_vmmap ? strtoul(str_vmmap, NULL, 0) * 1024 * 1024 : opt_vmem;
+        const size_t prefer  = (std::max)(opt_vmem / 10, (size_t) 384 * 1024 * 1024);
+        const size_t reserve = (std::min)(prefer, opt_vmem / 2);
+        this->map_limit    = (std::min)(budget, opt_vmem - reserve);
+        this->mapped_bytes = 0;
+    }
+    {
         unsigned int hw_n_threads = 0;
         unsigned int hw_n_hvx     = 0;
         unsigned int hw_n_hmx     = 0;
@@ -7110,9 +7147,19 @@ static const char * ggml_backend_hexagon_device_get_description(ggml_backend_dev
 
 static void ggml_backend_hexagon_device_get_memory(ggml_backend_dev_t dev, size_t * free, size_t * total) {
     *free  = 0;
-    *total = *free;
+    *total = 0;
 
-    GGML_UNUSED(dev);
+    auto dev_ctx = static_cast<ggml_backend_hexagon_device_context *>(dev->context);
+    if (dev_ctx == nullptr || dev_ctx->sess == nullptr) {
+        return;
+    }
+    const ggml_hexagon_session * sess = dev_ctx->sess.get();
+    // Every FastRPC mapping shares one CDSP VA pool, so the session caps the
+    // sum of its mappings with map_limit. Report the headroom: the core cannot
+    // see the pool otherwise, so it would keep giving the graph memory that
+    // the weights and the mapping cap have already claimed.
+    *total = sess->map_limit;
+    *free  = sess->mapped_bytes < sess->map_limit ? sess->map_limit - sess->mapped_bytes : 0;
 }
 
 static enum ggml_backend_dev_type ggml_backend_hexagon_device_get_type(ggml_backend_dev_t dev) {
@@ -7868,9 +7915,9 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
             if (opt_arch < 73) {
                 GGML_LOG_WARN("ggml-hex: Hexagon arch v%d is under supported range, capping at v73\n", opt_arch);
                 opt_arch = 73;
-            } else if (opt_arch > 81) {
-                GGML_LOG_WARN("ggml-hex: Hexagon arch v%d is over supported range, capping at v81\n", opt_arch);
-                opt_arch = 81;
+            } else if (opt_arch > 85) {
+                GGML_LOG_WARN("ggml-hex: Hexagon arch v%d is over supported range, capping at v85\n", opt_arch);
+                opt_arch = 85;
             }
         }
     } else {
